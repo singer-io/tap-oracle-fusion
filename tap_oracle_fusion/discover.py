@@ -1,4 +1,5 @@
 """Discovery logic for Oracle Fusion BICC datastore catalog generation."""
+import os
 import re
 import threading
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
@@ -17,6 +18,8 @@ DISCOVERY_LIMIT_KEYS = ("discovery_limit",)
 DISCOVERY_WORKER_KEYS = ("discovery_workers", 8)
 DISCOVERY_PARENTS_KEY = "discovery_parents"
 DISCOVERY_PROGRESS_LOG_EVERY = 250
+# Set by a runner that cannot accept larger catalogs; unset means no limit.
+MAX_DISCOVERED_STREAMS_ENV = "SINGER_MAX_DISCOVERED_STREAMS"
 
 
 def _normalize_stream_name(resource_name: str) -> str:
@@ -110,6 +113,14 @@ def _get_discovery_limit(config: Mapping[str, Any]) -> Optional[int]:
         if parsed > 0:
             return parsed
     return None
+
+
+def _get_max_discovered_streams() -> Optional[int]:
+    try:
+        parsed = int(os.environ.get(MAX_DISCOVERED_STREAMS_ENV))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
 
 
 def _get_discovery_workers(config: Mapping[str, Any]) -> int:
@@ -342,6 +353,13 @@ class BICCDiscoveryRunner:  # pylint: disable=too-many-instance-attributes
     def discover(self) -> Catalog:
         """Run discovery and return a Singer Catalog with all found BICC streams."""
         datastore_names = self.list_candidates()
+        max_streams = _get_max_discovered_streams()
+        if max_streams and len(datastore_names) > max_streams:
+            raise ValueError(
+                f"Discovery selected {len(datastore_names):,} datastores, "
+                f"exceeding the supported limit of {max_streams:,}. "
+                "Set Discovery Parents to narrow the selection."
+            )
         self._total_count = len(datastore_names)
         self._processed_count = 0
         LOGGER.info(

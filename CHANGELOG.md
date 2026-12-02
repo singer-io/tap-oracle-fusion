@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.0.6
+  * Stop discovery before fetching datastore details when more datastores are selected than the optional `SINGER_MAX_DISCOVERED_STREAMS` environment variable allows.
+
 ## 0.0.5
   * Retry BICC REST/SOAP requests on a new connection when the pooled keep-alive connection was closed by Oracle while idle (e.g. between downloads of a multi-file extract), instead of failing the table. `submitRequest` is never retried.
 
