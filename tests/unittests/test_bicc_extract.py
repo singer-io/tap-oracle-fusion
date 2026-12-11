@@ -10,6 +10,8 @@ from zipfile import ZipFile
 import requests
 
 from tap_oracle_fusion.bicc_extract import (
+    CONNECTION_RETRY_BACKOFF_SECONDS,
+    CONNECTION_RETRY_MAX_TRIES,
     BICCExtractClient,
     ExtractError,
     ExtractFile,
@@ -926,6 +928,94 @@ class TestPostNetworkErrors(unittest.TestCase):
         with self.assertRaises(ExtractError) as ctx:
             self._client().submit("DS.Worker", "job-1")
         self.assertIn("connection error", str(ctx.exception))
+
+    @mock.patch("tap_oracle_fusion.bicc_extract.time.sleep", return_value=None)
+    @mock.patch("requests.Session.close")
+    @mock.patch("requests.Session.post")
+    def test_dropped_connection_is_retried_on_a_new_connection(
+        self, mock_post, mock_close, mock_sleep
+    ):
+        mock_post.side_effect = [
+            requests.exceptions.ConnectionError(
+                "('Connection aborted.', RemoteDisconnected("
+                "'Remote end closed connection without response'))"
+            ),
+            _FakeResponse(200, "<root><state>SUCCEEDED</state></root>"),
+        ]
+        state = self._client().poll("REQ-001", poll_interval=0)
+        self.assertEqual(state, "SUCCEEDED")
+        self.assertEqual(mock_post.call_count, 2)
+        # Pooled connections are dropped before the retry so it uses a fresh one.
+        mock_close.assert_called_once()
+        mock_sleep.assert_called_once_with(CONNECTION_RETRY_BACKOFF_SECONDS)
+
+    @mock.patch("tap_oracle_fusion.bicc_extract.time.sleep", return_value=None)
+    @mock.patch("requests.Session.post")
+    def test_gives_up_after_max_tries(self, mock_post, _sleep):
+        mock_post.side_effect = requests.exceptions.ConnectionError("conn reset")
+        with self.assertRaises(ExtractError) as ctx:
+            self._client().download("123")
+        self.assertIn("connection error", str(ctx.exception))
+        self.assertEqual(mock_post.call_count, CONNECTION_RETRY_MAX_TRIES)
+
+    @mock.patch("tap_oracle_fusion.bicc_extract.time.sleep", return_value=None)
+    @mock.patch("requests.Session.post")
+    def test_submit_is_never_retried(self, mock_post, mock_sleep):
+        mock_post.side_effect = [
+            requests.exceptions.ConnectionError("conn reset"),
+            _FakeResponse(200, "<root><requestId><value>REQ-001</value></requestId></root>"),
+        ]
+        with self.assertRaises(ExtractError):
+            self._client().submit("DS.Worker", "job-1")
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @mock.patch("tap_oracle_fusion.bicc_extract.time.sleep", return_value=None)
+    @mock.patch("requests.Session.post")
+    def test_connect_timeout_is_not_retried(self, mock_post, mock_sleep):
+        # ConnectTimeout is both a ConnectionError and a Timeout; timeouts are not retried.
+        mock_post.side_effect = requests.exceptions.ConnectTimeout("connect timed out")
+        with self.assertRaises(ExtractError) as ctx:
+            self._client().download("123")
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @mock.patch("tap_oracle_fusion.bicc_extract.time.sleep", return_value=None)
+    @mock.patch("requests.Session.put")
+    def test_create_job_dropped_connection_is_retried(self, mock_put, _sleep):
+        mock_put.side_effect = [
+            requests.exceptions.ConnectionError("conn reset"),
+            _FakeResponse(200, json.dumps({"status": "SUCCESS", "id": "job-123"})),
+        ]
+        job_id = self._client().create_bicc_job("W.DS", "2020-01-01T00:00:00.000")
+        self.assertEqual(job_id, "job-123")
+        self.assertEqual(mock_put.call_count, 2)
+
+    @mock.patch("tap_oracle_fusion.bicc_extract.time.sleep", return_value=None)
+    @mock.patch("requests.Session.post")
+    def test_multi_file_extract_survives_dropped_connection_before_second_file(
+        self, mock_post, _sleep
+    ):
+        def file_response(zip_bytes):
+            body, ct = _make_multipart_body([
+                ({"content-type": "text/xml"}, b"<root/>"),
+                ({"content-type": "application/zip"}, zip_bytes),
+            ])
+            return _FakeResponse(200, content=body, headers={"Content-Type": ct})
+
+        file1 = _make_zip_bytes({"a.csv": "ID,NAME\n1,x\n"})
+        file2 = _make_zip_bytes({"b.csv": "ID,NAME\n2,y\n"})
+        mock_post.side_effect = [
+            file_response(file1),
+            # The connection sat idle while file 1's rows were written and was closed.
+            requests.exceptions.ConnectionError("Remote end closed connection without response"),
+            file_response(file2),
+        ]
+        files = [ExtractFile("file_w_ds-1.zip", "1"), ExtractFile("file_w_ds-2.zip", "2")]
+        rows = list(self._client()._iter_rows_from_files(files, "REQ-001"))
+        self.assertEqual([r["ID"] for r in rows], ["1", "2"])
+        self.assertEqual(mock_post.call_count, 3)
 
 
 if __name__ == "__main__":

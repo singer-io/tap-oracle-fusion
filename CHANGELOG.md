@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.0.5
+  * Retry BICC REST/SOAP requests on a new connection when the pooled keep-alive connection was closed by Oracle while idle (e.g. between downloads of a multi-file extract), instead of failing the table. `submitRequest` is never retried.
+
 ## 0.0.4
   * Fixed an SSRF vulnerability. [#12](https://github.com/singer-io/tap-oracle-fusion/pull/12)
 
