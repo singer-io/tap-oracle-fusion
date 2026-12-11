@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterator, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
@@ -28,6 +28,14 @@ JOBS_PATH = "biacm/rest/meta/jobs"
 DEFAULT_INITIAL_EXTRACT_DATE = "2000-01-01T00:00:00.000"
 TERMINAL_STATES = {"SUCCEEDED", "WARNING", "ERROR", "CANCELLED"}
 FATAL_STATES = {"ERROR", "CANCELLED"}
+# Oracle's front end closes keep-alive connections that sit idle for a few
+# minutes, while the pooled session can be idle for 30+ minutes between two
+# requests (e.g. while every row of one extract file is written before the
+# next file is downloaded). The first request on such a connection fails at
+# once with "Remote end closed connection without response", so repeatable
+# requests are retried on a fresh connection.
+CONNECTION_RETRY_MAX_TRIES = 3
+CONNECTION_RETRY_BACKOFF_SECONDS = 2
 
 
 def _set_csv_field_size_limit() -> None:
@@ -77,6 +85,42 @@ class BICCExtractClient:
         """Return a filesystem-safe slug for a datastore name."""
         return datastore.strip().lower().replace(".", "_")
 
+    def _discard_pooled_connections(self) -> None:
+        """Drop every pooled keep-alive connection of the session.
+
+        The session stays usable: its adapters open new pools (still the
+        IP-pinned ones from build_safe_session()) on the next request.
+        """
+        self.session.close()
+
+    def _send_with_connection_retry(
+        self, send: Callable[[], requests.Response], description: str
+    ) -> requests.Response:
+        """Call ``send`` and, on a dropped connection, retry it on a new connection.
+
+        Only use for requests that are safe to repeat. Timeouts are not retried.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return send()
+            except requests.exceptions.ConnectionError as exc:
+                if (
+                    isinstance(exc, requests.exceptions.Timeout)
+                    or attempt >= CONNECTION_RETRY_MAX_TRIES
+                ):
+                    raise
+                LOGGER.warning(
+                    "%s connection error on attempt %s/%s, retrying on a new connection: %s",
+                    description,
+                    attempt,
+                    CONNECTION_RETRY_MAX_TRIES,
+                    exc,
+                )
+                self._discard_pooled_connections()
+                time.sleep(CONNECTION_RETRY_BACKOFF_SECONDS * attempt)
+
     def create_bicc_job(
         self,
         datastore: str,
@@ -103,13 +147,16 @@ class BICCExtractClient:
             ],
         }
         try:
-            response = self.session.put(
-                f"{self.base_url}/{JOBS_PATH}",
-                json=job,
-                auth=(self.username, self.password),
-                headers={"Accept": "application/json"},
-                timeout=self.timeout,
-                allow_redirects=False,
+            response = self._send_with_connection_retry(
+                lambda: self.session.put(
+                    f"{self.base_url}/{JOBS_PATH}",
+                    json=job,
+                    auth=(self.username, self.password),
+                    headers={"Accept": "application/json"},
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                ),
+                "create-job",
             )
         except requests.exceptions.Timeout as exc:
             raise ExtractError(
@@ -209,21 +256,31 @@ class BICCExtractClient:
             total,
         )
 
-    def _post(self, url: str, envelope: str) -> requests.Response:
+    def _post(self, url: str, envelope: str, idempotent: bool = True) -> requests.Response:
         """Send a SOAP/XML POST request and return the raw response.
 
         Redirects are disabled: the envelope body carries the username/password
         in plaintext, so a 307/308 from an allow-listed host must never be
         followed to an arbitrary redirect target.
+
+        Idempotent requests are retried on a new connection when the pooled
+        one was dropped; pass idempotent=False for requests that must not be
+        repeated (submitRequest would start a second ESS run).
         """
-        try:
-            response = self.session.post(
+        def send() -> requests.Response:
+            return self.session.post(
                 url,
                 data=envelope.encode("utf-8"),
                 headers={"Content-Type": "text/xml; charset=utf-8"},
                 timeout=self.timeout,
                 allow_redirects=False,
             )
+
+        try:
+            if idempotent:
+                response = self._send_with_connection_retry(send, f"SOAP request to {url}")
+            else:
+                response = send()
         except requests.exceptions.Timeout as exc:
             raise ExtractError(
                 f"SOAP request timed out after {self.timeout}s to {url}: {exc}"
@@ -247,6 +304,7 @@ class BICCExtractClient:
             _submit_envelope(
                 self.base_url, self.username, self.password, datastore, job_id
             ),
+            idempotent=False,
         )
         request_id = _submit_request_id(resp.text)
         if not request_id:
