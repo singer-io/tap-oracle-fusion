@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="tap-oracle-fusion",
-    version="0.0.5",
+    version="0.0.6",
     description="Singer.io tap for extracting data from oracle-fusion API",
     author="Stitch",
     url="http://singer.io",
